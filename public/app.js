@@ -107,7 +107,7 @@
 
   // ---------- API ----------
   const CRED_KEY = "xc_player_creds";
-  const APP_VERSION = "2026-12-31.5";
+  const APP_VERSION = "2026-12-31.6";
   let serverVersion = "";
 
   function credStore() {
@@ -560,18 +560,22 @@
       const probe = await apiGet(`/api/probe?${qs.toString()}`);
       const lines = (probe.results || []).map((r) => {
         const bits = [`.${r.ext}`, `HTTP ${r.status ?? "-"}`, r.format || "-", r.contentType || "", r.head ? `head="${r.head}"` : "", r.error || ""];
+        if (r.hlsSegment) bits.push(`segment=${r.hlsSegment.ok ? "OK" : "HTTP " + (r.hlsSegment.status ?? "?") + " " + (r.hlsSegment.reason || r.hlsSegment.contentType || "")}`);
         return bits.filter(Boolean).join(" | ");
       });
       let hlsInfo = "";
       try {
         const h = await apiGet(`/api/diagnose-hls?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`);
         const pl = (h.playlistLines || []).slice(0, 7).join("\n    ");
-        hlsInfo = `\nHLS: playlist HTTP ${h.playlistStatus ?? "-"} (${h.playlistContentType || ""})\n    ${pl}`;
+        hlsInfo = `\nHLS: playlist HTTP ${h.playlistStatus ?? "-"} (${h.playlistContentType || ""})`;
+        if (h.playlistHeaders && Object.keys(h.playlistHeaders).length) hlsInfo += `\n    headers: ${JSON.stringify(h.playlistHeaders)}`;
+        hlsInfo += `\n    ${pl}`;
         if (h.firstUri) hlsInfo += `\n    first URI: ${h.firstUri}`;
         if ((h.variants || []).length) {
           hlsInfo += `\n    header tests:`;
           for (const v of h.variants) {
-            hlsInfo += `\n      ${v.profile}${v.range ? "+range" : ""} -> HTTP ${v.status ?? "-"} ${v.contentType || v.error || ""} (${v.bytes ?? 0} bytes)`;
+            const rh = v.responseHeaders && (v.responseHeaders.server || v.responseHeaders["cf-ray"] || v.responseHeaders.via);
+            hlsInfo += `\n      ${v.profile}${v.range ? "+range" : ""} -> HTTP ${v.status ?? "-"} ${v.contentType || v.error || ""} (${v.bytes ?? 0} bytes)${rh ? " [" + rh + "]" : ""}`;
           }
         }
         if (h.proxyCheck) {
@@ -582,7 +586,7 @@
       } catch (he) {
         hlsInfo = `\nHLS check failed: ${he.message}`;
       }
-      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}):\n` + (lines.join("\n") || "No probe results") + hlsInfo, probe.chosen ? "ok" : "error");
+      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}, chosen=.${probe.chosen?.ext || "none"}):\n` + (lines.join("\n") || "No probe results") + hlsInfo, probe.chosen ? "ok" : "error");
     } catch (e) {
       let debugLine = "";
       try {

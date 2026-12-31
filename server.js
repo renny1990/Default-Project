@@ -5,7 +5,7 @@ const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const APP_VERSION = "2026-12-31.5";
+const APP_VERSION = "2026-12-31.6";
 
 // Optional: allow self-signed TLS certificates on XC panels
 if (process.env.ALLOW_SELF_SIGNED === "1" || process.env.ALLOW_SELF_SIGNED === "true") {
@@ -140,15 +140,42 @@ function passResponseHeaders(upstream, res) {
 }
 
 const CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const MEDIA_PROFILES = ["browser-referer", "browser-only", "xc-agent", "minimal"];
+const MEDIA_PROFILES = ["browser-referer", "cdn-referer", "browser-referer-norigin", "browser-only", "xc-agent", "minimal"];
 
-function mediaRequestHeaders(req, session, profileName, withRange = true) {
-  const incomingUa = (req && req.headers["user-agent"]) || "";
+function captureCookies(headers, session) {
+  let raw = [];
+  try {
+    raw = headers.getSetCookie ? headers.getSetCookie()
+      : (headers.get("set-cookie") ? [headers.get("set-cookie")] : []);
+  } catch {}
+  if (!raw.length) return;
+  const jar = new Map((session.cdnCookies || []).map((c) => [c.split("=")[0].trim(), c]));
+  for (const item of raw) {
+    const pair = String(item).split(";")[0].trim();
+    if (!pair) continue;
+    const name = pair.split("=")[0].trim();
+    if (/^expires=$/i.test(name) || !pair.includes("=")) jar.delete(name);
+    else jar.set(name, pair);
+  }
+  session.cdnCookies = [...jar.values()];
+}
+
+function mediaRequestHeaders(req, session, profileName, withRange = true, targetUrl = "") {
+  const incomingUa = (req && req.headers && req.headers["user-agent"]) || "";
   // Some proxies/clients send a non-browser UA; use a real browser UA for media fetches.
   const ua = /Mozilla\/5\.0/i.test(incomingUa) ? incomingUa : CHROME_UA;
   const base = session.base;
+  let cdnOrigin = base;
+  try { cdnOrigin = new URL(targetUrl).origin; } catch {}
+  const cookie = (session.cdnCookies || []).join("; ");
   let headers;
   switch (profileName) {
+    case "cdn-referer":
+      headers = { "User-Agent": ua, Accept: "*/*", Referer: `${cdnOrigin}/` };
+      break;
+    case "browser-referer-norigin":
+      headers = { "User-Agent": ua, Accept: "*/*", Referer: `${base}/` };
+      break;
     case "browser-only":
       headers = { "User-Agent": ua, Accept: "*/*" };
       break;
@@ -162,24 +189,29 @@ function mediaRequestHeaders(req, session, profileName, withRange = true) {
     default:
       headers = { "User-Agent": ua, Accept: "*/*", Referer: `${base}/`, Origin: base };
   }
-  if (withRange && req && req.headers.range) headers["Range"] = req.headers.range;
+  if (cookie) headers["Cookie"] = cookie;
+  if (withRange && req && req.headers && req.headers.range) headers["Range"] = req.headers.range;
   return headers;
 }
 
 // Try browser-like headers first; if the panel rejects with 401/403, rotate header
 // profiles (and drop Range) and remember the first profile that worked for this session.
 async function fetchMedia(url, req, session, options = {}) {
-  const order = [session.mediaProfile || MEDIA_PROFILES[0], ...MEDIA_PROFILES]
-    .filter((v, i, a) => a.indexOf(v) === i);
+  // Once a profile works, stick to it (with two fallbacks) instead of hammering
+  // the upstream with a full rotation on every segment.
+  const order = session.mediaProfile
+    ? [session.mediaProfile, ...MEDIA_PROFILES.filter((p) => p !== session.mediaProfile).slice(0, 2)]
+    : MEDIA_PROFILES;
   const attempts = [];
   let lastStatus = 502;
   const timeout = options.timeout || 30000;
   for (const profile of order) {
     const variants = [{ profile, withRange: true }];
-    if (req && req.headers.range) variants.push({ profile: profile + "+no-range", actual: profile, withRange: false });
+    if (req && req.headers && req.headers.range) variants.push({ profile: profile + "+no-range", actual: profile, withRange: false });
     for (const v of variants) {
-      const headers = mediaRequestHeaders(req, session, v.actual || v.profile, v.withRange);
+      const headers = mediaRequestHeaders(req, session, v.actual || v.profile, v.withRange, url);
       const upstream = await fetchUpstreamRaw(url, { headers, timeout });
+      captureCookies(upstream.headers, session);
       if (upstream.ok) {
         session.mediaProfile = v.actual || v.profile;
         return upstream;
@@ -195,10 +227,24 @@ async function fetchMedia(url, req, session, options = {}) {
       }
     }
   }
+  session.mediaProfile = null; // force full profile rotation on next attempt
   const err = new Error(`Upstream media HTTP ${lastStatus}`);
   err.upstreamStatus = lastStatus;
   err.attempts = attempts;
   throw err;
+}
+
+function responseHeaderSummary(headers) {
+  const names = ["server", "via", "cf-ray", "x-powered-by", "x-cache", "content-length", "content-type", "cache-control", "set-cookie", "www-authenticate"];
+  const out = {};
+  for (const n of names) {
+    const v = headers.get(n);
+    if (!v) continue;
+    out[n] = n === "set-cookie"
+      ? (headers.getSetCookie ? headers.getSetCookie().map((c) => c.split(";")[0].split("=")[0] + "=***") : "present")
+      : v;
+  }
+  return out;
 }
 
 function redactUrl(url) {
@@ -410,6 +456,27 @@ app.get("/api/xmltv.php", async (req, res) => {
   }
 });
 
+// Verify that the first URI in an HLS playlist is actually fetchable through our proxy.
+async function checkHlsSegment(playlistUrl, req, s) {
+  try {
+    const upstream = await fetchMedia(playlistUrl, req, s, { timeout: 12000 });
+    const text = await upstream.text();
+    if (!looksLikeM3u8(Buffer.from(text.slice(0, 128)), upstream.headers.get("content-type") || "", playlistUrl)) {
+      return { ok: false, reason: "Playlist response was not HLS" };
+    }
+    const rawUri = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+    if (!rawUri) return { ok: true };
+    let segUrl;
+    try { segUrl = new URL(rawUri, playlistUrl).toString(); } catch { return { ok: false, reason: "Invalid segment URL" }; }
+    const seg = await fetchMedia(segUrl, req, s, { timeout: 12000 });
+    const ct = seg.headers.get("content-type") || "";
+    try { await seg.body?.cancel(); } catch {}
+    return { ok: seg.ok, status: seg.status, contentType: ct };
+  } catch (e) {
+    return { ok: false, status: e.upstreamStatus, reason: e.message };
+  }
+}
+
 // Probe a stream to figure out which format the panel actually serves (HLS vs raw TS vs MP4).
 app.get("/api/probe", async (req, res) => {
   const s = getSession(req);
@@ -426,6 +493,7 @@ app.get("/api/probe", async (req, res) => {
 
   const results = [];
   let chosen = null;
+  const probeAll = type === "live" && !ext;
   for (const candidate of candidates) {
     const url = buildStreamUrl(s, type, `${streamId}.${candidate}`, req.query);
     try {
@@ -465,14 +533,24 @@ app.get("/api/probe", async (req, res) => {
         format: isM3u8 ? "m3u8" : isTs ? "ts" : (upstream.ok ? "binary" : "error"),
         head: head.length ? head.subarray(0, 32).toString("utf8").replace(/[^\x20-\x7E]/g, ".") : "",
       };
+      if (probeAll && isM3u8) result.hlsSegment = await checkHlsSegment(url, {}, s);
       results.push(result);
-      if (upstream.ok && (isM3u8 || isTs || ct.includes("video") || ct.includes("octet-stream"))) {
+      if (!probeAll && upstream.ok && (isM3u8 || isTs || ct.includes("video") || ct.includes("octet-stream"))) {
         chosen = result;
         break;
       }
     } catch (e) {
       results.push({ ext: candidate, status: e.upstreamStatus, error: e.message, format: "error" });
     }
+  }
+  if (probeAll) {
+    const playable = results.filter((r) => r.status === 200 && ["m3u8", "ts", "binary"].includes(r.format));
+    chosen =
+      playable.find((r) => r.format === "m3u8" && r.hlsSegment && r.hlsSegment.ok) ||
+      playable.find((r) => r.format === "ts") ||
+      playable.find((r) => r.format === "m3u8") ||
+      playable[0] ||
+      null;
   }
   return res.json({ ok: true, version: APP_VERSION, chosen, results });
 });
@@ -492,6 +570,7 @@ app.get("/api/diagnose-hls", async (req, res) => {
     upstreamUrl: redactUrl(upstreamUrl),
     playlistStatus: null,
     playlistContentType: "",
+    playlistHeaders: {},
     playlistLines: [],
     firstUri: null,
     variants: [],
@@ -505,6 +584,7 @@ app.get("/api/diagnose-hls", async (req, res) => {
     const upstream = await fetchMedia(upstreamUrl, req, s, { timeout: 15000 });
     out.playlistStatus = upstream.status;
     out.playlistContentType = upstream.headers.get("content-type") || "";
+    out.playlistHeaders = responseHeaderSummary(upstream.headers);
     out.playlistProfile = s.mediaProfile || MEDIA_PROFILES[0];
     const text = await upstream.text();
     const rewritten = rewriteM3u8(text, upstreamUrl, s);
@@ -521,9 +601,7 @@ app.get("/api/diagnose-hls", async (req, res) => {
       const variants = [
         { profile: s.mediaProfile || MEDIA_PROFILES[0], range: false },
         { profile: s.mediaProfile || MEDIA_PROFILES[0], range: true },
-        { profile: "browser-only", range: false },
-        { profile: "xc-agent", range: false },
-        { profile: "minimal", range: false },
+        ...MEDIA_PROFILES.map((p) => ({ profile: p, range: false })),
       ];
       const seen = new Set();
       for (const v of variants) {
@@ -531,9 +609,10 @@ app.get("/api/diagnose-hls", async (req, res) => {
         if (seen.has(key)) continue;
         seen.add(key);
         try {
-          const headers = mediaRequestHeaders(req, s, v.profile, v.range);
+          const headers = mediaRequestHeaders(req, s, v.profile, v.range, segUrl);
           if (v.range && !headers.Range) headers.Range = "bytes=0-4095";
           const r = await fetchUpstreamRaw(segUrl, { headers, timeout: 12000 });
+          captureCookies(r.headers, s);
           let buf = Buffer.alloc(0);
           if (r.body && r.body.getReader) {
             const reader = r.body.getReader();
@@ -552,6 +631,7 @@ app.get("/api/diagnose-hls", async (req, res) => {
             range: v.range,
             status: r.status,
             contentType: r.headers.get("content-type") || "",
+            responseHeaders: responseHeaderSummary(r.headers),
             bytes: buf.length,
             head: buf.subarray(0, 48).toString("utf8").replace(/[^\x20-\x7E]/g, "."),
           });
