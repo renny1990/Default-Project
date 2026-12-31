@@ -107,10 +107,19 @@
 
   // ---------- API ----------
   const CRED_KEY = "xc_player_creds";
+  const APP_VERSION = "2026-12-31.2";
+  let serverVersion = "";
+
+  function credStore() {
+    try { sessionStorage.setItem(CRED_KEY, "1"); sessionStorage.removeItem(CRED_KEY); return sessionStorage; } catch {}
+    try { localStorage.setItem(CRED_KEY, "1"); localStorage.removeItem(CRED_KEY); return localStorage; } catch {}
+    return null;
+  }
 
   function getCreds() {
     try {
-      const raw = sessionStorage.getItem(CRED_KEY);
+      const store = credStore();
+      const raw = store && store.getItem(CRED_KEY);
       if (!raw) return null;
       const c = JSON.parse(raw);
       if (c && c.server && c.username && c.password) return c;
@@ -119,11 +128,11 @@
   }
 
   function saveCreds(c) {
-    try { sessionStorage.setItem(CRED_KEY, JSON.stringify(c)); } catch {}
+    try { const store = credStore(); if (store) store.setItem(CRED_KEY, JSON.stringify(c)); } catch {}
   }
 
   function clearCreds() {
-    try { sessionStorage.removeItem(CRED_KEY); } catch {}
+    try { const store = credStore(); if (store) store.removeItem(CRED_KEY); } catch {}
   }
 
   function authHeaders() {
@@ -154,8 +163,19 @@
       const err = new Error(msg);
       err.status = res.status;
       err.data = data;
-      // Session lost (e.g. container restarted): send user back to login cleanly.
+      // Session lost (e.g. container restarted): silently re-authenticate if we still have creds,
+      // then retry once. Otherwise send user back to login cleanly.
       if (res.status === 401 && path !== "/api/login") {
+        const c = getCreds();
+        if (c && !options._retried) {
+          try {
+            const relogin = await apiPost("/api/login", c);
+            if (relogin && relogin.ok) {
+              serverVersion = relogin.version || serverVersion;
+              return api(path, { ...options, _retried: true });
+            }
+          } catch {}
+        }
         clearCreds();
         showLogin();
         setLoginError("Session expired or credentials were rejected. Please sign in again.");
@@ -195,7 +215,7 @@
   function showMain(session) {
     state.session = session;
     $("userNameLabel").textContent = session.username || "User";
-    $("userPill").title = session.base || "";
+    $("userPill").title = `${session.base || ""} · Server v${serverVersion || APP_VERSION}`;
     hide(loginView);
     show(mainView);
     // Load active tab
@@ -212,6 +232,7 @@
     try {
       const data = await apiGet("/api/session");
       if (data && data.ok) {
+        serverVersion = data.version || "";
         showMain({ id: data.sessionId, username: data.username, base: data.base });
         return;
       }
@@ -236,6 +257,7 @@
       const data = await apiPost("/api/login", { server, username, password });
       if (data && data.ok) {
         saveCreds({ server, username, password });
+        serverVersion = data.version || "";
         showMain({ id: data.sessionId, username: data.account?.username || username, base: data.base || server });
       } else {
         setLoginError((data && data.error) || "Login failed.");
@@ -530,9 +552,10 @@
         const bits = [`.${r.ext}`, `HTTP ${r.status ?? "-"}`, r.format || "-", r.contentType || "", r.head ? `head="${r.head}"` : "", r.error || ""];
         return bits.filter(Boolean).join(" | ");
       });
-      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}):\n` + (lines.join("\n") || "No probe results"), probe.chosen ? "ok" : "error");
+      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}):\n` + (lines.join("\n") || "No probe results"), probe.chosen ? "ok" : "error");
     } catch (e) {
-      setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message}`, "error");
+      const ver = serverVersion || APP_VERSION;
+      setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message} (UI v${APP_VERSION}, server v${ver}). If server version is missing/older, rebuild the Portainer image.`, "error");
     }
   }
 
@@ -1353,5 +1376,7 @@
   }, 200));
 
   // ---------- Init ----------
+  const loginNote = document.querySelector(".login-note");
+  if (loginNote) loginNote.textContent += ` · UI v${APP_VERSION}`;
   restoreSession();
 })();

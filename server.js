@@ -5,6 +5,7 @@ const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const APP_VERSION = "2026-12-31.2";
 
 // Optional: allow self-signed TLS certificates on XC panels
 if (process.env.ALLOW_SELF_SIGNED === "1" || process.env.ALLOW_SELF_SIGNED === "true") {
@@ -241,6 +242,7 @@ app.post("/api/login", async (req, res) => {
     res.setHeader("Set-Cookie", `xc_session=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`);
     return res.json({
       ok: true,
+      version: APP_VERSION,
       sessionId,
       account: {
         username: userInfo.username || user,
@@ -267,10 +269,10 @@ app.post("/api/logout", (req, res) => {
 app.get("/api/session", (req, res) => {
   const s = getSession(req);
   if (!s) return res.status(401).json({ error: "Not authenticated" });
-  return res.json({ ok: true, sessionId: s.id, base: s.base, username: s.username });
+  return res.json({ ok: true, sessionId: s.id, version: APP_VERSION, base: s.base, username: s.username });
 });
 
-app.get("/api/health", (_req, res) => res.json({ ok: true }));
+app.get("/api/health", (_req, res) => res.json({ ok: true, version: APP_VERSION }));
 
 app.get("/api/player_api.php", async (req, res) => {
   const s = getSession(req);
@@ -375,7 +377,7 @@ app.get("/api/probe", async (req, res) => {
       results.push({ ext: candidate, error: e.message, format: "error" });
     }
   }
-  return res.json({ ok: true, chosen, results });
+  return res.json({ ok: true, version: APP_VERSION, chosen, results });
 });
 
 // Proxy actual stream playlists / segments / media.
