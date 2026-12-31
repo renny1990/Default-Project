@@ -209,9 +209,12 @@
   $("logoutBtn").addEventListener("click", async () => {
     try { await apiPost("/api/logout", {}); } catch {}
     // Stop any playing media
-    stopVideo($("liveVideo"));
-    stopVideo($("vodVideo"));
-    stopVideo($("seriesVideo"));
+    Object.values(players).forEach((ctx) => {
+      ctx.token++;
+      ctx.last = null;
+      stopVideo(ctx.video);
+      setPlayerStatus(ctx.prefix, "");
+    });
     // Reset state
     state.live = { categories: [], streams: [], byCategory: new Map(), selectedCategory: "all", selectedStream: null, search: "", loaded: false };
     state.vod = { categories: [], streams: [], byCategory: new Map(), selectedCategory: "all", selectedStream: null, search: "", loaded: false };
@@ -269,66 +272,226 @@
     return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
   }
 
-  // ---------- HLS / Video ----------
+  // ---------- Player engine: HLS (hls.js / native) + MPEG-TS (mpegts.js) + native video ----------
+  const players = {
+    live:   { video: $("liveVideo"),   overlay: $("livePlayerOverlay"),   prefix: "live",   token: 0, last: null },
+    vod:    { video: $("vodVideo"),    overlay: $("vodPlayerOverlay"),    prefix: "vod",    token: 0, last: null },
+    series: { video: $("seriesVideo"), overlay: $("seriesPlayerOverlay"), prefix: "series", token: 0, last: null },
+  };
+
+  function setPlayerStatus(prefix, msg, kind = "") {
+    const node = $(prefix + "PlayerStatus");
+    if (!node) return;
+    if (!msg) {
+      node.classList.add("hidden");
+      node.textContent = "";
+      return;
+    }
+    node.textContent = msg;
+    node.className = "player-status" + (kind ? " " + kind : "");
+    node.classList.remove("hidden");
+  }
+
   function stopVideo(video) {
     if (!video) return;
     if (video._hls) {
       try { video._hls.destroy(); } catch {}
       video._hls = null;
     }
+    if (video._mpegts) {
+      try { video._mpegts.destroy(); } catch {}
+      video._mpegts = null;
+    }
+    video.onerror = null;
     video.pause();
     video.removeAttribute("src");
-    video.load();
+    try { video.load(); } catch {}
   }
 
-  async function playStream({ video, overlay, url, title, sub, onError }) {
-    stopVideo(video);
-    if (overlay) overlay.classList.add("hidden");
-    const tryPlay = async () => {
-      try { await video.play(); } catch (e) { /* autoplay may be blocked; user can press play */ }
-    };
+  function tryPlayVideo(video) {
+    return video.play().catch(() => { /* autoplay blocked; user can press play */ });
+  }
 
-    const isHls = /\.m3u8(\?|$)/i.test(url);
-    if (isHls && window.Hls) {
-      if (window.Hls.isSupported()) {
-        const hls = new window.Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-          backBufferLength: 60,
-          maxBufferLength: 30,
-        });
-        video._hls = hls;
-        hls.attachMedia(video);
-        hls.on(window.Hls.Events.MEDIA_ATTACHED, () => {
-          hls.loadSource(url);
-        });
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => { tryPlay(); });
-        hls.on(window.Hls.Events.ERROR, (event, data) => {
-          if (data && data.fatal) {
-            console.warn("HLS fatal error", data);
-            if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-              hls.startLoad();
-            } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
-              hls.recoverMediaError();
-            } else {
-              hls.destroy();
-              video._hls = null;
-              if (onError) onError(data);
-            }
-          }
-        });
-        return;
-      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        // Safari native HLS
-        video.src = url;
-        await tryPlay();
-        return;
-      }
+  function attachVideoErrorHandler(ctx, label) {
+    ctx.video.onerror = () => {
+      const code = ctx.video.error ? ctx.video.error.code : "?";
+      const msg = ctx.video.error ? ctx.video.error.message : "Media decode error";
+      setPlayerStatus(ctx.prefix, `${label} playback failed (media error ${code}: ${msg}). The browser may not support this codec/container.`, "error");
+      setNowPlaying(ctx.prefix, $("" + ctx.prefix + "NowTitle").textContent, "Playback error");
+    };
+  }
+
+  function playHls(ctx, url, token, onFatal) {
+    const { video, prefix } = ctx;
+    stopVideo(video);
+    ctx.overlay.classList.add("hidden");
+    attachVideoErrorHandler(ctx, "HLS");
+
+    if (window.Hls && window.Hls.isSupported()) {
+      const hls = new window.Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 30,
+        maxBufferLength: 30,
+        manifestLoadingMaxRetry: 1,
+        levelLoadingMaxRetry: 1,
+        fragLoadingMaxRetry: 2,
+      });
+      video._hls = hls;
+      let netRetries = 0;
+      let mediaRetries = 0;
+
+      hls.attachMedia(video);
+      hls.on(window.Hls.Events.MEDIA_ATTACHED, () => hls.loadSource(url));
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (token !== ctx.token) return;
+        tryPlayVideo(video);
+      });
+      hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+        if (token !== ctx.token || !data || !data.fatal) return;
+        const detail = data.details || data.type || "Unknown HLS error";
+        const respCode = data.response && data.response.code ? ` (HTTP ${data.response.code})` : "";
+        console.warn("[HLS]", detail, data);
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+          netRetries++;
+          setPlayerStatus(prefix, `HLS network hiccup (${detail}${respCode}), retrying ${netRetries}/2...`);
+          hls.startLoad();
+          return;
+        }
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
+          mediaRetries++;
+          setPlayerStatus(prefix, `HLS media error (${detail}), recovering...`);
+          hls.recoverMediaError();
+          return;
+        }
+        try { hls.destroy(); } catch {}
+        video._hls = null;
+        setPlayerStatus(prefix, `HLS failed: ${detail}${respCode}. Click Diagnose for details.`, "error");
+        setNowPlaying(prefix, $(prefix + "NowTitle").textContent, "HLS error");
+        if (onFatal) onFatal();
+      });
+      return;
     }
-    // Non-HLS (mp4/mkv etc) or fallback
+
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = url;
+      video.load();
+      tryPlayVideo(video);
+      return;
+    }
+
+    setPlayerStatus(prefix, "HLS is not supported by this browser and hls.js failed to load.", "error");
+    if (onFatal) onFatal();
+  }
+
+  function playTs(ctx, url, token, isLive = true) {
+    const { video, prefix } = ctx;
+    stopVideo(video);
+    ctx.overlay.classList.add("hidden");
+
+    if (!window.mpegts || !window.mpegts.isSupported || !window.mpegts.isSupported()) {
+      setPlayerStatus(prefix, "MPEG-TS stream detected, but mpegts.js is not supported in this browser.", "error");
+      return;
+    }
+
+    const player = window.mpegts.createPlayer(
+      { type: "mpegts", isLive, url },
+      { enableWorker: true, liveSyncDurationCount: 3, lazyLoadMaxDuration: 30 }
+    );
+    video._mpegts = player;
+    player.attachMediaElement(video);
+    player.on(window.mpegts.Events.ERROR, (errType, errDetail) => {
+      if (token !== ctx.token) return;
+      console.warn("[MPEG-TS]", errType, errDetail);
+      setPlayerStatus(prefix, `MPEG-TS error: ${errType} / ${errDetail}. Click Diagnose for details.`, "error");
+      setNowPlaying(prefix, $(prefix + "NowTitle").textContent, "TS error");
+    });
+    player.load();
+    try { video.play().catch(() => {}); } catch {}
+  }
+
+  function playDirect(ctx, url, ext, label) {
+    const { video, prefix } = ctx;
+    stopVideo(video);
+    ctx.overlay.classList.add("hidden");
+    attachVideoErrorHandler(ctx, label || ext.toUpperCase());
     video.src = url;
     video.load();
-    await tryPlay();
+    tryPlayVideo(video);
+  }
+
+  async function playSource(ctx, { type, id, ext, title, sub, statusLabel }) {
+    const token = ++ctx.token;
+    ctx.last = { type, id, ext };
+    setNowPlaying(ctx.prefix, title, "Detecting stream format...");
+    setPlayerStatus(ctx.prefix, "Detecting stream format...");
+
+    let probe;
+    try {
+      const qs = new URLSearchParams({ type, id: String(id) });
+      if (ext) qs.set("ext", ext);
+      probe = await apiGet(`/api/probe?${qs.toString()}`);
+    } catch (e) {
+      setPlayerStatus(ctx.prefix, `Stream probe failed: ${e.message}`, "error");
+      setNowPlaying(ctx.prefix, title, "Stream error");
+      return;
+    }
+    if (token !== ctx.token) return;
+
+    const chosen = probe && probe.chosen;
+    if (!chosen) {
+      const summary = (probe.results || [])
+        .map((r) => `${r.ext}: ${r.status || ""} ${r.contentType || r.error || ""}`.trim())
+        .join(" | ");
+      setPlayerStatus(ctx.prefix, `Panel did not return a playable stream. ${summary || "No response"}`, "error");
+      setNowPlaying(ctx.prefix, title, "No playable stream");
+      return;
+    }
+
+    const url = `/api/stream/${encodeURIComponent(type)}/${encodeURIComponent(id)}.${encodeURIComponent(chosen.ext)}`;
+    const fmt = chosen.format;
+    const desc = statusLabel || title;
+
+    if (fmt === "m3u8") {
+      setPlayerStatus(ctx.prefix, `Playing HLS (.m3u8) — ${desc}`, "ok");
+      setNowPlaying(ctx.prefix, title, sub || "HLS");
+      playHls(ctx, url, token, () => {
+        if (type === "live" && token === ctx.token) {
+          setPlayerStatus(ctx.prefix, "HLS failed; trying raw MPEG-TS fallback...");
+          const tsUrl = `/api/stream/live/${encodeURIComponent(id)}.ts`;
+          playTs(ctx, tsUrl, token, true);
+        }
+      });
+    } else if (fmt === "ts") {
+      setPlayerStatus(ctx.prefix, `Playing MPEG-TS (.ts) — ${desc}`, "ok");
+      setNowPlaying(ctx.prefix, title, sub || "MPEG-TS");
+      playTs(ctx, url, token, type === "live");
+    } else {
+      setPlayerStatus(ctx.prefix, `Playing ${chosen.ext.toUpperCase()} (${chosen.contentType || "binary"}) — ${desc}`, "ok");
+      setNowPlaying(ctx.prefix, title, sub || chosen.ext.toUpperCase());
+      playDirect(ctx, url, chosen.ext, chosen.ext.toUpperCase());
+    }
+  }
+
+  async function showDiagnostics(ctx) {
+    if (!ctx.last) {
+      setPlayerStatus(ctx.prefix, "Select a channel, movie, or episode first.");
+      return;
+    }
+    const { type, id, ext } = ctx.last;
+    setPlayerStatus(ctx.prefix, "Running stream diagnostics...");
+    try {
+      const qs = new URLSearchParams({ type, id: String(id) });
+      if (ext) qs.set("ext", ext);
+      const probe = await apiGet(`/api/probe?${qs.toString()}`);
+      const lines = (probe.results || []).map((r) => {
+        const bits = [`.${r.ext}`, `HTTP ${r.status ?? "-"}`, r.format || "-", r.contentType || "", r.head ? `head="${r.head}"` : "", r.error || ""];
+        return bits.filter(Boolean).join(" | ");
+      });
+      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}):\n` + (lines.join("\n") || "No probe results"), probe.chosen ? "ok" : "error");
+    } catch (e) {
+      setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message}`, "error");
+    }
   }
 
   function setNowPlaying(prefix, title, sub) {
@@ -481,23 +644,15 @@
     });
 
     const name = String(stream.name || "Channel");
-    setNowPlaying("live", name, "Connecting...");
     $("epgSubtitle").textContent = `EPG for ${name}`;
 
-    // Build stream url. Prefer m3u8 for browser HLS playback.
-    const streamId = String(stream.stream_id);
-    const direct = `/api/stream/live/${encodeURIComponent(streamId)}.m3u8`;
-    $("liveNowSub").textContent = "Loading stream...";
-
-    await playStream({
-      video: $("liveVideo"),
-      overlay: $("livePlayerOverlay"),
-      url: direct,
+    // Probe both HLS (.m3u8) and raw MPEG-TS (.ts), then play whichever the panel serves.
+    playSource(players.live, {
+      type: "live",
+      id: String(stream.stream_id),
       title: name,
       sub: "Live",
-      onError: () => { $("liveNowSub").textContent = "Stream error. Try reload."; },
     });
-    $("liveNowSub").textContent = "Live";
 
     // Load EPG
     loadEpgForStream(stream).catch((err) => {
@@ -509,6 +664,7 @@
   $("liveReloadBtn").addEventListener("click", () => {
     if (state.live.selectedStream) selectLiveStream(state.live.selectedStream);
   });
+  $("liveDiagBtn").addEventListener("click", () => showDiagnostics(players.live));
 
   $("liveSearch").addEventListener("input", debounce((e) => {
     state.live.search = e.target.value || "";
@@ -896,24 +1052,16 @@
 
   async function playVod(streamId, ext, name) {
     const safeExt = String(ext || "mp4").replace(/[^a-zA-Z0-9]/g, "") || "mp4";
-    // For VOD, many panels serve mp4/mkv directly. HLS may not be available.
-    // Try the extension as-is. If it's mkv/avi in browser, playback may fail, but mp4/ts usually works.
-    const url = `/api/stream/movie/${encodeURIComponent(String(streamId))}.${safeExt}`;
-    setNowPlaying("vod", name, "Loading...");
-    $("vodPlayerOverlay").classList.add("hidden");
-    try {
-      await playStream({
-        video: $("vodVideo"),
-        overlay: $("vodPlayerOverlay"),
-        url,
-        title: name,
-        onError: () => { $("vodNowSub").textContent = "Playback error. Format may not be supported by browser."; },
-      });
-      $("vodNowSub").textContent = "Playing";
-    } catch (e) {
-      $("vodNowSub").textContent = "Playback error.";
-    }
+    playSource(players.vod, {
+      type: "movie",
+      id: String(streamId),
+      ext: safeExt,
+      title: name,
+      sub: safeExt.toUpperCase(),
+    });
   }
+
+  $("vodDiagBtn").addEventListener("click", () => showDiagnostics(players.vod));
 
   $("vodSearch").addEventListener("input", debounce((e) => {
     state.vod.search = e.target.value || "";
@@ -1139,24 +1287,17 @@
   async function playEpisode(epId, ext, seriesName, seasonKey, epNum, title) {
     if (!epId) return;
     const safeExt = String(ext || "mp4").replace(/[^a-zA-Z0-9]/g, "") || "mp4";
-    const url = `/api/stream/series/${encodeURIComponent(epId)}.${safeExt}`;
     const fullTitle = `${seriesName} - S${seasonKey}E${epNum}`;
-    setNowPlaying("series", fullTitle, title);
-    $("seriesPlayerOverlay").classList.add("hidden");
-    $("seriesNowSub").textContent = "Loading...";
-    try {
-      await playStream({
-        video: $("seriesVideo"),
-        overlay: $("seriesPlayerOverlay"),
-        url,
-        title: fullTitle,
-        onError: () => { $("seriesNowSub").textContent = "Playback error. Format may not be supported by browser."; },
-      });
-      $("seriesNowSub").textContent = title;
-    } catch (e) {
-      $("seriesNowSub").textContent = "Playback error.";
-    }
+    playSource(players.series, {
+      type: "series",
+      id: String(epId),
+      ext: safeExt,
+      title: fullTitle,
+      sub: title,
+    });
   }
+
+  $("seriesDiagBtn").addEventListener("click", () => showDiagnostics(players.series));
 
   $("seriesSearch").addEventListener("input", debounce((e) => {
     state.series.search = e.target.value || "";

@@ -16,7 +16,9 @@ The UI is dark-mode by default and runs as a single Docker container.
 - VOD movie browser with posters, details, and playback
 - Series browser with season/episode picker
 - Built-in server-side proxy for API and stream requests (helps with CORS and keeps credentials off the browser URL bar)
-- HLS playback in the browser via `hls.js` (with native Safari HLS fallback)
+- **HLS (`.m3u8`)** playback via bundled `hls.js` (with native Safari HLS fallback)
+- **Raw MPEG-TS (`.ts`)** playback via bundled `mpegts.js` — auto-detects whether your panel serves HLS or TS
+- Automatic stream format detection (`/api/probe`) and visible player status/diagnostics (**Diagnose** buttons)
 - Docker-ready
 
 ## Quick start (Docker)
@@ -114,6 +116,7 @@ Open http://localhost:3000
 | Environment variable | Default | Description |
 |---|---:|---|
 | `PORT` | `3000` | Port the web server listens on |
+| `ALLOW_SELF_SIGNED` | unset | Set to `1` if your XC panel uses a self-signed HTTPS certificate |
 
 Example:
 
@@ -124,9 +127,8 @@ docker run --rm -p 8080:8080 -e PORT=8080 xc-web-player
 ## Notes / limitations
 
 - **Credentials:** Credentials are sent to this app's server so it can authenticate with your XC panel and proxy requests. They are kept in memory for the session and are not written to disk by this app.
-- **Browser playback:** Playback depends on what formats your provider supplies and what your browser can decode.
-  - Live streams are requested as HLS (`.m3u8`) for browser compatibility.
-  - Movies/series are played using the container/extension reported by the panel (often `.mp4`). Formats like `.mkv` may not play in all browsers.
+- **HLS and TS playback:** Before playing a channel, the app probes both `.m3u8` (HLS via `hls.js`) and `.ts` (raw MPEG-TS via `mpegts.js`) and uses whichever your panel serves. If a stream fails, the status bar shows the reason and the **Diagnose** button displays HTTP status, content-type, and stream header bytes — useful when reporting provider issues.
+- **Movies / Series:** Playback uses the container/extension reported by the panel (often `.mp4`), with HLS/TS detection as needed. Formats like `.mkv` may not play in all browsers.
 - **EPG:** The app uses the XC `get_short_epg` endpoint for the selected live channel. If a provider does not supply EPG data, the panel will show "EPG unavailable".
 - **Large portals:** For very large channel/VOD lists, the UI caps rendered items per view and encourages search/filtering to keep the page responsive.
 - **Security:** This is intended for personal/self-hosted use. If you expose it to the internet, put it behind HTTPS and appropriate access controls (the app itself does not add its own login gate beyond the XC login).
