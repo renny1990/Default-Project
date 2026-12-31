@@ -107,7 +107,7 @@
 
   // ---------- API ----------
   const CRED_KEY = "xc_player_creds";
-  const APP_VERSION = "2026-12-31.3";
+  const APP_VERSION = "2026-12-31.4";
   let serverVersion = "";
 
   function credStore() {
@@ -400,7 +400,7 @@
 
     if (window.Hls && window.Hls.isSupported()) {
       const hls = new window.Hls({
-        enableWorker: true,
+        enableWorker: false, // safer behind reverse proxies / restrictive browser contexts
         lowLatencyMode: false,
         backBufferLength: 30,
         maxBufferLength: 30,
@@ -439,7 +439,7 @@
         video._hls = null;
         setPlayerStatus(prefix, `HLS failed: ${detail}${respCode}. Click Diagnose for details.`, "error");
         setNowPlaying(prefix, $(prefix + "NowTitle").textContent, "HLS error");
-        if (onFatal) onFatal();
+        if (onFatal) onFatal(`${detail}${respCode}`);
       });
       return;
     }
@@ -452,7 +452,7 @@
     }
 
     setPlayerStatus(prefix, "HLS is not supported by this browser and hls.js failed to load.", "error");
-    if (onFatal) onFatal();
+    if (onFatal) onFatal("HLS not supported");
   }
 
   function playTs(ctx, url, token, isLive = true) {
@@ -526,10 +526,14 @@
     if (fmt === "m3u8") {
       setPlayerStatus(ctx.prefix, `Playing HLS (.m3u8) — ${desc}`, "ok");
       setNowPlaying(ctx.prefix, title, sub || "HLS");
-      playHls(ctx, url, token, () => {
-        if (type === "live" && token === ctx.token) {
-          setPlayerStatus(ctx.prefix, "HLS failed; trying raw MPEG-TS fallback...");
+      playHls(ctx, url, token, (hlsDetail) => {
+        if (token !== ctx.token) return;
+        const hasTs = (probe.results || []).some((r) => r.ext === "ts" && r.status === 200 && r.format === "ts");
+        if (type === "live" && hasTs) {
+          setPlayerStatus(ctx.prefix, `HLS failed (${hlsDetail}); trying raw MPEG-TS fallback...`, "error");
           playTs(ctx, streamUrl("live", id, "ts"), token, true);
+        } else {
+          setPlayerStatus(ctx.prefix, `HLS failed: ${hlsDetail}. Click Diagnose for playlist/segment details.`, "error");
         }
       });
     } else if (fmt === "ts") {
@@ -558,7 +562,17 @@
         const bits = [`.${r.ext}`, `HTTP ${r.status ?? "-"}`, r.format || "-", r.contentType || "", r.head ? `head="${r.head}"` : "", r.error || ""];
         return bits.filter(Boolean).join(" | ");
       });
-      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}):\n` + (lines.join("\n") || "No probe results"), probe.chosen ? "ok" : "error");
+      let hlsInfo = "";
+      try {
+        const h = await apiGet(`/api/diagnose-hls?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`);
+        const pl = (h.playlistLines || []).slice(0, 6).join("\n    ");
+        hlsInfo = `\nHLS: playlist HTTP ${h.playlistStatus ?? "-"} (${h.playlistContentType || ""})\n    ${pl}`;
+        if (h.firstUri) hlsInfo += `\n    first URI -> HTTP ${h.segmentStatus ?? "-"} ${h.segmentContentType || ""} (${h.segmentBytes ?? 0} bytes)`;
+        if (h.error) hlsInfo += `\n    error: ${h.error}`;
+      } catch (he) {
+        hlsInfo = `\nHLS check failed: ${he.message}`;
+      }
+      setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}):\n` + (lines.join("\n") || "No probe results") + hlsInfo, probe.chosen ? "ok" : "error");
     } catch (e) {
       let debugLine = "";
       try {

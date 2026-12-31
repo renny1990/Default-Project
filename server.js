@@ -5,7 +5,7 @@ const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const APP_VERSION = "2026-12-31.3";
+const APP_VERSION = "2026-12-31.4";
 
 // Optional: allow self-signed TLS certificates on XC panels
 if (process.env.ALLOW_SELF_SIGNED === "1" || process.env.ALLOW_SELF_SIGNED === "true") {
@@ -109,7 +109,8 @@ function safeJsonParse(text) {
 function buildStreamUrl(session, type, ref, query = {}) {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query || {})) {
-    if (k === "u" || k === "session" || Array.isArray(v)) continue;
+    // Never leak our own routing/session parameters to the XC panel
+    if (["u", "session", "sid", "type", "id", "ext"].includes(k) || Array.isArray(v)) continue;
     qs.set(k, String(v));
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
@@ -405,6 +406,40 @@ app.get("/api/probe", async (req, res) => {
     }
   }
   return res.json({ ok: true, version: APP_VERSION, chosen, results });
+});
+
+// Deep HLS diagnostic: inspects the playlist and the first referenced URI through our proxy.
+app.get("/api/diagnose-hls", async (req, res) => {
+  const s = getSession(req);
+  if (!s) return res.status(401).json({ error: "Not authenticated" });
+  const { type = "live", id } = req.query;
+  const streamId = String(id || "").trim();
+  if (!streamId || !["live", "movie", "series"].includes(type)) {
+    return res.status(400).json({ error: "Invalid parameters" });
+  }
+  const upstreamUrl = buildStreamUrl(s, type, `${streamId}.m3u8`, req.query);
+  const out = { version: APP_VERSION, upstreamUrl, playlistStatus: null, playlistLines: [], firstUri: null, segmentStatus: null, segmentContentType: null, segmentHead: "" };
+  try {
+    const upstream = await fetchUpstreamRaw(upstreamUrl, { timeout: 15000 });
+    out.playlistStatus = upstream.status;
+    out.playlistContentType = upstream.headers.get("content-type") || "";
+    const text = await upstream.text();
+    const rewritten = rewriteM3u8(text, upstreamUrl, s);
+    out.playlistLines = rewritten.split(/\r?\n/).filter(Boolean).slice(0, 12);
+    const uriLine = rewritten.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+    if (uriLine) {
+      out.firstUri = uriLine;
+      const segRes = await fetchUpstreamRaw(`http://127.0.0.1:${PORT}${uriLine}`, { headers: { Range: "bytes=0-4095" }, timeout: 15000 });
+      out.segmentStatus = segRes.status;
+      out.segmentContentType = segRes.headers.get("content-type") || "";
+      const buf = Buffer.from(await segRes.arrayBuffer());
+      out.segmentHead = buf.subarray(0, 64).toString("utf8").replace(/[^\x20-\x7E]/g, ".");
+      out.segmentBytes = buf.length;
+    }
+  } catch (e) {
+    out.error = e.message;
+  }
+  return res.json(out);
 });
 
 // Proxy actual stream playlists / segments / media.
