@@ -127,7 +127,8 @@ docker run --rm -p 8080:8080 -e PORT=8080 xc-web-player
 ## Notes / limitations
 
 - **Credentials:** Credentials are sent to this app's server so it can authenticate with your XC panel and proxy requests. They are kept in memory on the server and in your browser's `sessionStorage` (cleared when the tab closes); they are not written to disk by this app. Using `sessionStorage` + auth headers means a container restart/redeploy won't break your active session.
-- **HLS and TS playback:** Before playing a channel, the app probes both `.m3u8` (HLS via `hls.js`) and `.ts` (raw MPEG-TS via `mpegts.js`) and uses whichever your panel serves. If a stream fails, the status bar shows the reason and the **Diagnose** button displays HTTP status, content-type, and stream header bytes — useful when reporting provider issues.
+- **HLS and TS playback:** Before playing a channel, the app probes both `.m3u8` (HLS via `hls.js`) and `.ts` (raw MPEG-TS via `mpegts.js`) and uses whichever your panel serves. Segment/stream requests are proxied with browser-like headers and automatically retry with alternate header profiles if the panel returns `401`/`403` (anti-hotlink protection).
+- **Diagnose button:** Shows HTTP status, content-type, stream header bytes, plus deep HLS checks (rewritten playlist lines, first segment URL, per-header-profile results, and `/api/seg` proxy check) — useful when reporting provider issues.
 - **Movies / Series:** Playback uses the container/extension reported by the panel (often `.mp4`), with HLS/TS detection as needed. Formats like `.mkv` may not play in all browsers.
 - **EPG:** The app uses the XC `get_short_epg` endpoint for the selected live channel. If a provider does not supply EPG data, the panel will show "EPG unavailable".
 - **Large portals:** For very large channel/VOD lists, the UI caps rendered items per view and encourages search/filtering to keep the page responsive.

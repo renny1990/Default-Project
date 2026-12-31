@@ -107,7 +107,7 @@
 
   // ---------- API ----------
   const CRED_KEY = "xc_player_creds";
-  const APP_VERSION = "2026-12-31.4";
+  const APP_VERSION = "2026-12-31.5";
   let serverVersion = "";
 
   function credStore() {
@@ -565,9 +565,19 @@
       let hlsInfo = "";
       try {
         const h = await apiGet(`/api/diagnose-hls?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`);
-        const pl = (h.playlistLines || []).slice(0, 6).join("\n    ");
+        const pl = (h.playlistLines || []).slice(0, 7).join("\n    ");
         hlsInfo = `\nHLS: playlist HTTP ${h.playlistStatus ?? "-"} (${h.playlistContentType || ""})\n    ${pl}`;
-        if (h.firstUri) hlsInfo += `\n    first URI -> HTTP ${h.segmentStatus ?? "-"} ${h.segmentContentType || ""} (${h.segmentBytes ?? 0} bytes)`;
+        if (h.firstUri) hlsInfo += `\n    first URI: ${h.firstUri}`;
+        if ((h.variants || []).length) {
+          hlsInfo += `\n    header tests:`;
+          for (const v of h.variants) {
+            hlsInfo += `\n      ${v.profile}${v.range ? "+range" : ""} -> HTTP ${v.status ?? "-"} ${v.contentType || v.error || ""} (${v.bytes ?? 0} bytes)`;
+          }
+        }
+        if (h.proxyCheck) {
+          hlsInfo += `\n    via /api/seg -> HTTP ${h.proxyCheck.status ?? "-"} ${h.proxyCheck.contentType || h.proxyCheck.error || ""} (${h.proxyCheck.bytes ?? 0} bytes)`;
+        }
+        if (h.recommendedProfile) hlsInfo += `\n    working profile: ${h.recommendedProfile}`;
         if (h.error) hlsInfo += `\n    error: ${h.error}`;
       } catch (he) {
         hlsInfo = `\nHLS check failed: ${he.message}`;

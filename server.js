@@ -5,7 +5,7 @@ const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const APP_VERSION = "2026-12-31.4";
+const APP_VERSION = "2026-12-31.5";
 
 // Optional: allow self-signed TLS certificates on XC panels
 if (process.env.ALLOW_SELF_SIGNED === "1" || process.env.ALLOW_SELF_SIGNED === "true") {
@@ -139,10 +139,77 @@ function passResponseHeaders(upstream, res) {
   }
 }
 
-function forwardRequestHeaders(req, extra = {}) {
-  const headers = { "User-Agent": "XCWebPlayer/1.0", Accept: "*/*", ...extra };
-  if (req.headers.range) headers["Range"] = req.headers.range;
+const CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const MEDIA_PROFILES = ["browser-referer", "browser-only", "xc-agent", "minimal"];
+
+function mediaRequestHeaders(req, session, profileName, withRange = true) {
+  const incomingUa = (req && req.headers["user-agent"]) || "";
+  // Some proxies/clients send a non-browser UA; use a real browser UA for media fetches.
+  const ua = /Mozilla\/5\.0/i.test(incomingUa) ? incomingUa : CHROME_UA;
+  const base = session.base;
+  let headers;
+  switch (profileName) {
+    case "browser-only":
+      headers = { "User-Agent": ua, Accept: "*/*" };
+      break;
+    case "xc-agent":
+      headers = { "User-Agent": "XCWebPlayer/1.0", Accept: "*/*", Referer: `${base}/` };
+      break;
+    case "minimal":
+      headers = { "User-Agent": ua, Accept: "*/*", Connection: "close" };
+      break;
+    case "browser-referer":
+    default:
+      headers = { "User-Agent": ua, Accept: "*/*", Referer: `${base}/`, Origin: base };
+  }
+  if (withRange && req && req.headers.range) headers["Range"] = req.headers.range;
   return headers;
+}
+
+// Try browser-like headers first; if the panel rejects with 401/403, rotate header
+// profiles (and drop Range) and remember the first profile that worked for this session.
+async function fetchMedia(url, req, session, options = {}) {
+  const order = [session.mediaProfile || MEDIA_PROFILES[0], ...MEDIA_PROFILES]
+    .filter((v, i, a) => a.indexOf(v) === i);
+  const attempts = [];
+  let lastStatus = 502;
+  const timeout = options.timeout || 30000;
+  for (const profile of order) {
+    const variants = [{ profile, withRange: true }];
+    if (req && req.headers.range) variants.push({ profile: profile + "+no-range", actual: profile, withRange: false });
+    for (const v of variants) {
+      const headers = mediaRequestHeaders(req, session, v.actual || v.profile, v.withRange);
+      const upstream = await fetchUpstreamRaw(url, { headers, timeout });
+      if (upstream.ok) {
+        session.mediaProfile = v.actual || v.profile;
+        return upstream;
+      }
+      lastStatus = upstream.status;
+      attempts.push({ profile: v.profile, status: upstream.status, contentType: upstream.headers.get("content-type") || "" });
+      try { await upstream.body?.cancel(); } catch {}
+      if (upstream.status !== 401 && upstream.status !== 403) {
+        const err = new Error(`Upstream media HTTP ${upstream.status}`);
+        err.upstreamStatus = upstream.status;
+        err.attempts = attempts;
+        throw err;
+      }
+    }
+  }
+  const err = new Error(`Upstream media HTTP ${lastStatus}`);
+  err.upstreamStatus = lastStatus;
+  err.attempts = attempts;
+  throw err;
+}
+
+function redactUrl(url) {
+  try {
+    const u = new URL(url);
+    // XC stream URLs embed credentials in path segments: /live/user/pass/...
+    u.pathname = u.pathname.replace(/(\/(?:live|movie|series)\/)[^/]+\/[^/]+\//, "$1***:***/");
+    return u.toString();
+  } catch {
+    return String(url);
+  }
 }
 
 async function sendUpstreamBody(upstream, res) {
@@ -362,10 +429,12 @@ app.get("/api/probe", async (req, res) => {
   for (const candidate of candidates) {
     const url = buildStreamUrl(s, type, `${streamId}.${candidate}`, req.query);
     try {
-      let upstream = await fetchUpstreamRaw(url, { headers: { Range: "bytes=0-8191" }, timeout: 12000 });
-      if (upstream.status === 416) {
-        try { await upstream.body?.cancel(); } catch {}
-        upstream = await fetchUpstreamRaw(url, { timeout: 12000 });
+      let upstream;
+      try {
+        upstream = await fetchMedia(url, { headers: { range: "bytes=0-8191" } }, s, { timeout: 12000 });
+      } catch (e) {
+        if (e.upstreamStatus !== 416) throw e;
+        upstream = await fetchMedia(url, {}, s, { timeout: 12000 });
       }
       let head = Buffer.alloc(0);
       if (upstream.body && upstream.body.getReader) {
@@ -402,13 +471,13 @@ app.get("/api/probe", async (req, res) => {
         break;
       }
     } catch (e) {
-      results.push({ ext: candidate, error: e.message, format: "error" });
+      results.push({ ext: candidate, status: e.upstreamStatus, error: e.message, format: "error" });
     }
   }
   return res.json({ ok: true, version: APP_VERSION, chosen, results });
 });
 
-// Deep HLS diagnostic: inspects the playlist and the first referenced URI through our proxy.
+// Deep HLS diagnostic: inspects the playlist, the first segment URL, and header variants.
 app.get("/api/diagnose-hls", async (req, res) => {
   const s = getSession(req);
   if (!s) return res.status(401).json({ error: "Not authenticated" });
@@ -418,23 +487,109 @@ app.get("/api/diagnose-hls", async (req, res) => {
     return res.status(400).json({ error: "Invalid parameters" });
   }
   const upstreamUrl = buildStreamUrl(s, type, `${streamId}.m3u8`, req.query);
-  const out = { version: APP_VERSION, upstreamUrl, playlistStatus: null, playlistLines: [], firstUri: null, segmentStatus: null, segmentContentType: null, segmentHead: "" };
+  const out = {
+    version: APP_VERSION,
+    upstreamUrl: redactUrl(upstreamUrl),
+    playlistStatus: null,
+    playlistContentType: "",
+    playlistLines: [],
+    firstUri: null,
+    variants: [],
+    proxyCheck: null,
+    segmentStatus: null,
+    segmentContentType: "",
+    segmentHead: "",
+    segmentBytes: 0,
+  };
   try {
-    const upstream = await fetchUpstreamRaw(upstreamUrl, { timeout: 15000 });
+    const upstream = await fetchMedia(upstreamUrl, req, s, { timeout: 15000 });
     out.playlistStatus = upstream.status;
     out.playlistContentType = upstream.headers.get("content-type") || "";
+    out.playlistProfile = s.mediaProfile || MEDIA_PROFILES[0];
     const text = await upstream.text();
     const rewritten = rewriteM3u8(text, upstreamUrl, s);
-    out.playlistLines = rewritten.split(/\r?\n/).filter(Boolean).slice(0, 12);
+    out.playlistLines = rewritten.split(/\r?\n/).filter(Boolean).slice(0, 12).map(redactUrl);
+
+    const rawUri = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
     const uriLine = rewritten.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
-    if (uriLine) {
-      out.firstUri = uriLine;
-      const segRes = await fetchUpstreamRaw(`http://127.0.0.1:${PORT}${uriLine}`, { headers: { Range: "bytes=0-4095" }, timeout: 15000 });
-      out.segmentStatus = segRes.status;
-      out.segmentContentType = segRes.headers.get("content-type") || "";
-      const buf = Buffer.from(await segRes.arrayBuffer());
-      out.segmentHead = buf.subarray(0, 64).toString("utf8").replace(/[^\x20-\x7E]/g, ".");
-      out.segmentBytes = buf.length;
+    if (rawUri && uriLine) {
+      let segUrl;
+      try { segUrl = new URL(rawUri, upstreamUrl).toString(); } catch { segUrl = rawUri; }
+      out.firstUri = redactUrl(segUrl);
+      out.firstUriIsAbsolute = /^https?:\/\//i.test(rawUri);
+
+      const variants = [
+        { profile: s.mediaProfile || MEDIA_PROFILES[0], range: false },
+        { profile: s.mediaProfile || MEDIA_PROFILES[0], range: true },
+        { profile: "browser-only", range: false },
+        { profile: "xc-agent", range: false },
+        { profile: "minimal", range: false },
+      ];
+      const seen = new Set();
+      for (const v of variants) {
+        const key = `${v.profile}|${v.range}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        try {
+          const headers = mediaRequestHeaders(req, s, v.profile, v.range);
+          if (v.range && !headers.Range) headers.Range = "bytes=0-4095";
+          const r = await fetchUpstreamRaw(segUrl, { headers, timeout: 12000 });
+          let buf = Buffer.alloc(0);
+          if (r.body && r.body.getReader) {
+            const reader = r.body.getReader();
+            const res = await Promise.race([
+              reader.read(),
+              new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+            ]);
+            if (res.timedOut) buf = Buffer.from("TIMEOUT");
+            else if (res.value) buf = Buffer.from(res.value);
+            try { await reader.cancel(); } catch {}
+          } else {
+            buf = Buffer.from(await r.arrayBuffer());
+          }
+          out.variants.push({
+            profile: v.profile,
+            range: v.range,
+            status: r.status,
+            contentType: r.headers.get("content-type") || "",
+            bytes: buf.length,
+            head: buf.subarray(0, 48).toString("utf8").replace(/[^\x20-\x7E]/g, "."),
+          });
+          if (r.ok && out.segmentStatus === null) {
+            out.segmentStatus = r.status;
+            out.segmentContentType = r.headers.get("content-type") || "";
+            out.segmentHead = buf.subarray(0, 64).toString("utf8").replace(/[^\x20-\x7E]/g, ".");
+            out.segmentBytes = buf.length;
+            s.mediaProfile = v.profile;
+            out.recommendedProfile = v.profile;
+          }
+        } catch (e) {
+          out.variants.push({ profile: v.profile, range: v.range, status: 0, error: e.message });
+        }
+      }
+      if (out.segmentStatus === null && out.variants.length) {
+        const v = out.variants[0];
+        out.segmentStatus = v.status;
+        out.segmentContentType = v.contentType || "";
+        out.segmentHead = v.head || "";
+        out.segmentBytes = v.bytes || 0;
+      }
+
+      // Also verify our own /api/seg proxy path end-to-end.
+      try {
+        const pr = await fetchUpstreamRaw(`http://127.0.0.1:${PORT}${uriLine}`, { timeout: 12000 });
+        let buf = Buffer.alloc(0);
+        if (pr.body && pr.body.getReader) {
+          const reader = pr.body.getReader();
+          const res = await Promise.race([reader.read(), new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+          if (res.timedOut) buf = Buffer.from("TIMEOUT");
+          else if (res.value) buf = Buffer.from(res.value);
+          try { await reader.cancel(); } catch {}
+        }
+        out.proxyCheck = { status: pr.status, contentType: pr.headers.get("content-type") || "", bytes: buf.length, head: buf.subarray(0, 48).toString("utf8").replace(/[^\x20-\x7E]/g, ".") };
+      } catch (e) {
+        out.proxyCheck = { status: 0, error: e.message };
+      }
     }
   } catch (e) {
     out.error = e.message;
@@ -453,7 +608,7 @@ app.get("/api/stream/:type/:streamRef", async (req, res) => {
 
   const upstreamUrl = buildStreamUrl(s, type, safeRef, req.query);
   try {
-    const upstream = await fetchUpstreamRaw(upstreamUrl, { headers: forwardRequestHeaders(req), timeout: 30000 });
+    const upstream = await fetchMedia(upstreamUrl, req, s, { timeout: 30000 });
     res.status(upstream.status);
     passResponseHeaders(upstream, res);
     res.setHeader("X-XC-Proxy", "1");
@@ -512,7 +667,7 @@ app.get("/api/stream/:type/:streamRef", async (req, res) => {
 
     return sendUpstreamBody(upstream, res);
   } catch (e) {
-    if (!res.headersSent) return res.status(502).json({ error: `Stream proxy failed: ${e.message}` });
+    if (!res.headersSent) return res.status(e.upstreamStatus || 502).json({ error: `Stream proxy failed: ${e.message}` });
     try { res.end(); } catch {}
   }
 });
@@ -530,7 +685,7 @@ app.get("/api/seg", async (req, res) => {
     return res.status(403).send("Forbidden host");
   }
   try {
-    const upstream = await fetchUpstreamRaw(target.toString(), { headers: forwardRequestHeaders(req), timeout: 30000 });
+    const upstream = await fetchMedia(target.toString(), req, s, { timeout: 30000 });
     res.status(upstream.status);
     passResponseHeaders(upstream, res);
     const ct = upstream.headers.get("content-type") || "";
@@ -578,7 +733,7 @@ app.get("/api/seg", async (req, res) => {
     }
     return sendUpstreamBody(upstream, res);
   } catch (e) {
-    if (!res.headersSent) return res.status(502).send("Segment fetch failed");
+    if (!res.headersSent) return res.status(e.upstreamStatus || 502).send(`Segment fetch failed: ${e.message}`);
     else try { res.end(); } catch {}
   }
 });
