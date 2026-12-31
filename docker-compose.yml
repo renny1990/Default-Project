@@ -1,0 +1,10 @@
+﻿services:
+  xc-web-player:
+    build: .
+    image: xc-web-player:latest
+    container_name: xc-web-player
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+    restart: unless-stopped
