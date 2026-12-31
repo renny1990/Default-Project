@@ -106,9 +106,43 @@
   }
 
   // ---------- API ----------
+  const CRED_KEY = "xc_player_creds";
+
+  function getCreds() {
+    try {
+      const raw = sessionStorage.getItem(CRED_KEY);
+      if (!raw) return null;
+      const c = JSON.parse(raw);
+      if (c && c.server && c.username && c.password) return c;
+    } catch {}
+    return null;
+  }
+
+  function saveCreds(c) {
+    try { sessionStorage.setItem(CRED_KEY, JSON.stringify(c)); } catch {}
+  }
+
+  function clearCreds() {
+    try { sessionStorage.removeItem(CRED_KEY); } catch {}
+  }
+
+  function authHeaders() {
+    const c = getCreds();
+    if (!c) return {};
+    return {
+      "X-XC-Server": c.server,
+      "X-XC-Username": c.username,
+      "X-XC-Password": c.password,
+    };
+  }
+
   async function api(path, options = {}) {
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+        ...(options.headers || {}),
+      },
       credentials: "same-origin",
       ...options,
     });
@@ -120,6 +154,12 @@
       const err = new Error(msg);
       err.status = res.status;
       err.data = data;
+      // Session lost (e.g. container restarted): send user back to login cleanly.
+      if (res.status === 401 && path !== "/api/login") {
+        clearCreds();
+        showLogin();
+        setLoginError("Session expired or credentials were rejected. Please sign in again.");
+      }
       throw err;
     }
     return data;
@@ -172,7 +212,7 @@
     try {
       const data = await apiGet("/api/session");
       if (data && data.ok) {
-        showMain({ username: data.username, base: data.base });
+        showMain({ id: data.sessionId, username: data.username, base: data.base });
         return;
       }
     } catch (_) {
@@ -195,7 +235,8 @@
     try {
       const data = await apiPost("/api/login", { server, username, password });
       if (data && data.ok) {
-        showMain({ username: data.account?.username || username, base: data.base || server });
+        saveCreds({ server, username, password });
+        showMain({ id: data.sessionId, username: data.account?.username || username, base: data.base || server });
       } else {
         setLoginError((data && data.error) || "Login failed.");
       }
@@ -207,7 +248,9 @@
   });
 
   $("logoutBtn").addEventListener("click", async () => {
+    setLoginError("");
     try { await apiPost("/api/logout", {}); } catch {}
+    clearCreds();
     // Stop any playing media
     Object.values(players).forEach((ctx) => {
       ctx.token++;
@@ -448,7 +491,7 @@
       return;
     }
 
-    const url = `/api/stream/${encodeURIComponent(type)}/${encodeURIComponent(id)}.${encodeURIComponent(chosen.ext)}`;
+    const url = streamUrl(type, id, chosen.ext);
     const fmt = chosen.format;
     const desc = statusLabel || title;
 
@@ -458,8 +501,7 @@
       playHls(ctx, url, token, () => {
         if (type === "live" && token === ctx.token) {
           setPlayerStatus(ctx.prefix, "HLS failed; trying raw MPEG-TS fallback...");
-          const tsUrl = `/api/stream/live/${encodeURIComponent(id)}.ts`;
-          playTs(ctx, tsUrl, token, true);
+          playTs(ctx, streamUrl("live", id, "ts"), token, true);
         }
       });
     } else if (fmt === "ts") {
@@ -492,6 +534,11 @@
     } catch (e) {
       setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message}`, "error");
     }
+  }
+
+  function streamUrl(type, id, ext) {
+    const sid = state.session && state.session.id ? `?sid=${encodeURIComponent(state.session.id)}` : "";
+    return `/api/stream/${encodeURIComponent(type)}/${encodeURIComponent(id)}.${encodeURIComponent(ext)}${sid}`;
   }
 
   function setNowPlaying(prefix, title, sub) {

@@ -47,9 +47,29 @@ function parseCookies(str) {
 function getSession(req) {
   const header = req.headers["x-session-id"];
   const cookie = parseCookies(req.headers.cookie || "")["xc_session"];
-  const id = header || cookie;
-  if (!id || !sessions.has(id)) return null;
-  return { id, ...sessions.get(id) };
+  const querySid = req.query && req.query.sid;
+  const id = header || cookie || querySid;
+  if (id && sessions.has(id)) return { id, ...sessions.get(id) };
+
+  // Header-based auth: survives container restarts and proxies that strip cookies.
+  const hServer = req.headers["x-xc-server"];
+  const hUser = req.headers["x-xc-username"];
+  const hPass = req.headers["x-xc-password"];
+  if (hServer && hUser && hPass) {
+    try {
+      const base = normalizeBaseUrl(String(hServer));
+      const username = String(hUser);
+      const password = String(hPass);
+      const key = "hdr_" + crypto.createHash("sha256").update(`${base}\0${username}\0${password}`).digest("hex");
+      if (!sessions.has(key)) {
+        sessions.set(key, { base, username, password, allowedHosts: new Set([new URL(base).host]), createdAt: Date.now() });
+      }
+      return { id: key, ...sessions.get(key) };
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 async function fetchUpstream(url, options = {}) {
@@ -153,7 +173,8 @@ function toProxyUrl(uri, upstreamUrl, session) {
     const abs = new URL(uri, upstreamUrl);
     if (!/^https?:$/i.test(abs.protocol)) return uri;
     if (session && session.allowedHosts) session.allowedHosts.add(abs.host);
-    return `/api/seg?u=${encodeURIComponent(abs.toString())}`;
+    const sid = session && session.id ? `&sid=${encodeURIComponent(session.id)}` : "";
+    return `/api/seg?u=${encodeURIComponent(abs.toString())}${sid}`;
   } catch {
     return uri;
   }
@@ -246,7 +267,7 @@ app.post("/api/logout", (req, res) => {
 app.get("/api/session", (req, res) => {
   const s = getSession(req);
   if (!s) return res.status(401).json({ error: "Not authenticated" });
-  return res.json({ ok: true, base: s.base, username: s.username });
+  return res.json({ ok: true, sessionId: s.id, base: s.base, username: s.username });
 });
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
