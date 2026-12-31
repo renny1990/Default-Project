@@ -5,7 +5,7 @@ const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const APP_VERSION = "2026-12-31.2";
+const APP_VERSION = "2026-12-31.3";
 
 // Optional: allow self-signed TLS certificates on XC panels
 if (process.env.ALLOW_SELF_SIGNED === "1" || process.env.ALLOW_SELF_SIGNED === "true") {
@@ -274,6 +274,33 @@ app.get("/api/session", (req, res) => {
 
 app.get("/api/health", (_req, res) => res.json({ ok: true, version: APP_VERSION }));
 
+// Unauthenticated diagnostics: reports which auth signals reach the server (no secrets).
+app.get("/api/debug-auth", (req, res) => {
+  const cookie = parseCookies(req.headers.cookie || "")["xc_session"];
+  const s = getSession(req);
+  let source = null;
+  if (s) {
+    if (cookie && s.id === cookie) source = "cookie";
+    else if (req.headers["x-session-id"] === s.id) source = "session-header";
+    else if (req.query && req.query.sid === s.id) source = "query-sid";
+    else source = "credentials-headers";
+  }
+  res.json({
+    ok: true,
+    version: APP_VERSION,
+    authenticated: Boolean(s),
+    source,
+    sees: {
+      cookie: Boolean(cookie),
+      sessionIdHeader: Boolean(req.headers["x-session-id"]),
+      sidQuery: Boolean(req.query && req.query.sid),
+      xcServerHeader: Boolean(req.headers["x-xc-server"]),
+      xcUsernameHeader: Boolean(req.headers["x-xc-username"]),
+      xcPasswordHeader: Boolean(req.headers["x-xc-password"]),
+    },
+  });
+});
+
 app.get("/api/player_api.php", async (req, res) => {
   const s = getSession(req);
   if (!s) return res.status(401).json({ error: "Not authenticated" });
@@ -330,9 +357,9 @@ app.get("/api/probe", async (req, res) => {
     : type === "live" ? ["m3u8", "ts"] : ["mp4", "m3u8", "ts", "mkv"];
 
   const results = [];
+  let chosen = null;
   for (const candidate of candidates) {
     const url = buildStreamUrl(s, type, `${streamId}.${candidate}`, req.query);
-    let chosen = null;
     try {
       let upstream = await fetchUpstreamRaw(url, { headers: { Range: "bytes=0-8191" }, timeout: 12000 });
       if (upstream.status === 416) {
@@ -435,10 +462,13 @@ app.get("/api/stream/:type/:streamRef", async (req, res) => {
       res.removeHeader("Content-Range");
       res.setHeader("Content-Type", looksLikeTs(first.subarray(0, 400), ct) ? "video/mp2t" : (ct || "application/octet-stream"));
       if (reader) {
-        const nodeRest = Readable.fromWeb(upstream.body);
         const combined = Readable.from((async function* () {
           if (first.length) yield first;
-          yield* nodeRest;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            yield Buffer.from(value);
+          }
         })());
         return combined.pipe(res);
       }
@@ -500,10 +530,13 @@ app.get("/api/seg", async (req, res) => {
       res.removeHeader("Content-Range");
       res.setHeader("Content-Type", looksLikeTs(first.subarray(0, 400), ct) ? "video/mp2t" : (ct || "application/octet-stream"));
       if (reader) {
-        const nodeRest = Readable.fromWeb(upstream.body);
         return Readable.from((async function* () {
           if (first.length) yield first;
-          yield* nodeRest;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            yield Buffer.from(value);
+          }
         })()).pipe(res);
       }
       return res.send(first);

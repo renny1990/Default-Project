@@ -107,7 +107,7 @@
 
   // ---------- API ----------
   const CRED_KEY = "xc_player_creds";
-  const APP_VERSION = "2026-12-31.2";
+  const APP_VERSION = "2026-12-31.3";
   let serverVersion = "";
 
   function credStore() {
@@ -145,8 +145,14 @@
     };
   }
 
+  function withSid(path) {
+    const sid = state.session && state.session.id;
+    if (!sid) return path;
+    return `${path}${path.includes("?") ? "&" : "?"}sid=${encodeURIComponent(sid)}`;
+  }
+
   async function api(path, options = {}) {
-    const res = await fetch(path, {
+    const res = await fetch(withSid(path), {
       headers: {
         "Content-Type": "application/json",
         ...authHeaders(),
@@ -554,8 +560,15 @@
       });
       setPlayerStatus(ctx.prefix, `Diagnostics (${type} #${id}, server v${probe.version || serverVersion || APP_VERSION}):\n` + (lines.join("\n") || "No probe results"), probe.chosen ? "ok" : "error");
     } catch (e) {
-      const ver = serverVersion || APP_VERSION;
-      setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message} (UI v${APP_VERSION}, server v${ver}). If server version is missing/older, rebuild the Portainer image.`, "error");
+      let debugLine = "";
+      try {
+        const d = await apiGet("/api/debug-auth");
+        debugLine = `\nAuth check: server v${d.version}, authenticated=${d.authenticated}, source=${d.source || "none"}, sees=${JSON.stringify(d.sees)}`;
+        serverVersion = d.version || serverVersion;
+      } catch (de) {
+        debugLine = `\nAuth check failed: ${de.message}`;
+      }
+      setPlayerStatus(ctx.prefix, `Diagnostics failed: ${e.message} (UI v${APP_VERSION}, server v${serverVersion || "unknown"}).${debugLine}`, "error");
     }
   }
 
@@ -1378,5 +1391,6 @@
   // ---------- Init ----------
   const loginNote = document.querySelector(".login-note");
   if (loginNote) loginNote.textContent += ` · UI v${APP_VERSION}`;
+  fetch("/api/health").then((r) => r.json()).then((d) => { serverVersion = d.version || ""; }).catch(() => {});
   restoreSession();
 })();
