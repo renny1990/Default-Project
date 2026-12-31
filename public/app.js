@@ -581,6 +581,9 @@
         if (h.proxyCheck) {
           hlsInfo += `\n    via /api/seg -> HTTP ${h.proxyCheck.status ?? "-"} ${h.proxyCheck.contentType || h.proxyCheck.error || ""} (${h.proxyCheck.bytes ?? 0} bytes)`;
         }
+        if (h.tsProxyCheck) {
+          hlsInfo += `\n    raw TS proxy -> HTTP ${h.tsProxyCheck.status ?? "-"} ${h.tsProxyCheck.contentType || h.tsProxyCheck.error || ""} (${h.tsProxyCheck.bytes ?? 0} bytes)`;
+        }
         if (h.recommendedProfile) hlsInfo += `\n    working profile: ${h.recommendedProfile}`;
         if (h.error) hlsInfo += `\n    error: ${h.error}`;
       } catch (he) {

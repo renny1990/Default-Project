@@ -671,6 +671,25 @@ app.get("/api/diagnose-hls", async (req, res) => {
         out.proxyCheck = { status: 0, error: e.message };
       }
     }
+
+    // Also check raw .ts through our own proxy (important when HLS segments are CDN-blocked).
+    if (type === "live") {
+      try {
+        const tsUrl = `http://127.0.0.1:${PORT}/api/stream/live/${encodeURIComponent(streamId)}.ts?sid=${encodeURIComponent(s.id)}`;
+        const tr = await fetchUpstreamRaw(tsUrl, { timeout: 12000 });
+        let buf = Buffer.alloc(0);
+        if (tr.body && tr.body.getReader) {
+          const reader = tr.body.getReader();
+          const rr = await Promise.race([reader.read(), new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+          if (rr.timedOut) buf = Buffer.from("TIMEOUT");
+          else if (rr.value) buf = Buffer.from(rr.value);
+          try { await reader.cancel(); } catch {}
+        }
+        out.tsProxyCheck = { status: tr.status, contentType: tr.headers.get("content-type") || "", bytes: buf.length, head: buf.subarray(0, 48).toString("utf8").replace(/[^\x20-\x7E]/g, ".") };
+      } catch (e) {
+        out.tsProxyCheck = { status: 0, error: e.message };
+      }
+    }
   } catch (e) {
     out.error = e.message;
   }
@@ -688,15 +707,20 @@ app.get("/api/stream/:type/:streamRef", async (req, res) => {
 
   const upstreamUrl = buildStreamUrl(s, type, safeRef, req.query);
   try {
-    const upstream = await fetchMedia(upstreamUrl, req, s, { timeout: 30000 });
+    // For live streams, avoid forwarding browser Range to prevent upstream 403/416 quirks
+    // on continuous TS/HLS feeds. VOD keeps Range for seeking.
+    const mediaReq = (type === "live") ? { headers: {} } : req;
+    const upstream = await fetchMedia(upstreamUrl, mediaReq, s, { timeout: 30000 });
     res.status(upstream.status);
     passResponseHeaders(upstream, res);
     res.setHeader("X-XC-Proxy", "1");
+    res.setHeader("Accept-Ranges", "none");
 
     const ct = upstream.headers.get("content-type") || "";
     const maybePlaylist = /\.m3u8$/i.test(safeRef) || ct.toLowerCase().includes("mpegurl") || ct.toLowerCase().includes("m3u8");
+    const maybeLiveBinary = type === "live" || looksLikeTs(Buffer.alloc(0), ct) || /octet-stream|video\/mp2t|mpegts/i.test(ct);
 
-    if (upstream.ok && maybePlaylist) {
+    if (upstream.ok && (maybePlaylist || maybeLiveBinary)) {
       // Never buffer an entire stream: inspect only the first chunk, then either rewrite
       // a playlist (bounded) or pipe the live binary stream straight through.
       const reader = upstream.body && upstream.body.getReader ? upstream.body.getReader() : null;
@@ -730,7 +754,9 @@ app.get("/api/stream/:type/:streamRef", async (req, res) => {
       // Not a playlist (e.g. panel returns raw MPEG-TS for .m3u8). Stream it without buffering.
       res.removeHeader("Content-Length");
       res.removeHeader("Content-Range");
+      res.status(200);
       res.setHeader("Content-Type", looksLikeTs(first.subarray(0, 400), ct) ? "video/mp2t" : (ct || "application/octet-stream"));
+      res.setHeader("Cache-Control", "no-store");
       if (reader) {
         const combined = Readable.from((async function* () {
           if (first.length) yield first;
@@ -798,7 +824,10 @@ app.get("/api/seg", async (req, res) => {
       }
       res.removeHeader("Content-Length");
       res.removeHeader("Content-Range");
+      res.status(200);
       res.setHeader("Content-Type", looksLikeTs(first.subarray(0, 400), ct) ? "video/mp2t" : (ct || "application/octet-stream"));
+      res.setHeader("Accept-Ranges", "none");
+      res.setHeader("Cache-Control", "no-store");
       if (reader) {
         return Readable.from((async function* () {
           if (first.length) yield first;
